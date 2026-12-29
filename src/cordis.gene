@@ -1,0 +1,61 @@
+# Supported host-facing Cordis surface. Implementation partitions remain
+# private behind this module.
+
+(mod cordis)
+
+(import
+  ActivationContext
+  CompositionError
+  ConfigValidationError
+  Context
+  ContextDisposed
+  ContinuationAlreadyCalled
+  CordisError
+  DependenciesUnavailable
+  Disposable
+  DuplicateProvider
+  EffectDisposed
+  EffectLease
+  EffectOwner
+  EffectScope
+  HookDispatchError
+  HookKey
+  HookMode
+  HookSubject
+  InstanceDisposed
+  InstanceState
+  InvocationLimits
+  Loader
+  LoaderOptions
+  PluginActivationError
+  PluginCall
+  PluginCallKind
+  PluginCleanupError
+  PluginInstance
+  PluginInvoker
+  PluginSpec
+  ProviderLease
+  PublicationParticipant
+  RealmId
+  ReconcileMode
+  RecoveryRequired
+  ReloadRejected
+  Requirement
+  RetirementTicket
+  Runtime
+  RuntimeOptions
+  ServiceContractError
+  ServiceKey
+  ServiceUnavailable
+  UndeclaredRequirement
+  config_update
+  default_plugin_invoker
+  hmr_reloaded
+  hook_key
+  invocation_limits
+  invoke_effect_owner
+  new_runtime
+  service_key
+  spawn_effect_call
+  spawn_host_call
+  ^from "./runtime" ^^export)

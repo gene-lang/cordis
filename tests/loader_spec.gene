@@ -1,0 +1,267 @@
+(mod cordis_loader_spec)
+
+(import $test/[after_each assert_equal assert_raises describe it])
+
+(import
+  CompositionError
+  InstanceState
+  LoaderOptions
+  PluginSpec
+  ReconcileMode
+  Requirement
+  RuntimeOptions
+  default_plugin_invoker
+  invocation_limits
+  new_runtime
+  ^from "../src/cordis")
+
+(import LoadedValue loaded_key ^from "../fixtures/contract")
+
+(type LoaderBoom : Error)
+
+(describe "Cordis loader"
+  (after_each [t]
+    (if ($present? t/runtime) t/runtime/.close))
+
+  (it "publishes staged revisions and preserves the live composition on rejection" [t]
+    (fn uid_for [snapshot, plugin : Str]
+      (for instance in snapshot/instances
+        (if (== instance/plugin plugin) (return instance/uid)))
+      nil)
+
+    (var direct_activations ($cell 0))
+    (var direct_cleanups ($cell 0))
+    (var direct_value ($cell 0))
+    (fn activate_direct_consumer [ctx, config]
+      (var service (ctx .require loaded_key))
+      (direct_value .set service/.LoadedValue:value)
+      (direct_activations .set (+ direct_activations/.get 1))
+      (ctx .defer
+        (fn [] (direct_cleanups .set (+ direct_cleanups/.get 1)))))
+    (var direct_consumer_spec
+      (PluginSpec ^id "direct/consumer" ^config_schema nil
+        ^requires [(Requirement ^key loaded_key ^config nil)]
+        ^provides [] ^reload nil ^activate activate_direct_consumer))
+
+    (var runtime
+      (new_runtime
+        (RuntimeOptions ^logger nil ^invoker (default_plugin_invoker)
+                        ^default_limits (invocation_limits))))
+    (set t/runtime runtime)
+    (runtime .admit_service_key loaded_key)
+    (var direct_consumer
+      (runtime .install runtime/.root direct_consumer_spec nil))
+    runtime/.await_settled
+    (assert_equal direct_consumer/.state InstanceState/pending
+      "a direct consumer starts pending before loader publication")
+    (var loader
+      (runtime .loader
+        (LoaderOptions
+          ^plugin_root "fixtures/plugins"
+          ^shared ["fixtures/contract.gene" "src/plugin_api.gene"]
+          ^max_namespaces []
+          ^default_limits nil ^reload_policy nil)))
+
+    (var first_manifest
+      {^format 1
+       ^entries [
+         {^id "provider" ^plugin_id "fixture/provider"
+          ^module "provider.gene" ^config 40}
+       ]})
+    (var first (loader .reconcile first_manifest ReconcileMode/staged))
+    (assert_equal first/entries/0/state "active"
+      "incremental reconcile must load and activate the sandboxed plugin")
+    (assert_equal ((runtime/.root .require loaded_key) .LoadedValue:value) 40
+      "a loader provider must publish through the ordinary runtime index")
+    ($assert (&& (== direct_consumer/.state InstanceState/active)
+                (== direct_value/.get 40))
+      "staged publication must wake directly installed consumers")
+    (var original_inspection runtime/.inspect)
+    (var original_provider_uid
+      (uid_for original_inspection "fixture/provider"))
+    (var original_consumer_uid
+      (uid_for original_inspection "direct/consumer"))
+    ($assert (> first/entries/0/graph/nodes/.size 0)
+      "loader snapshots must retain immutable generation graphs")
+
+    (var rejected_candidate
+      {^format 1
+       ^entries [
+         {^id "provider" ^module "provider.gene" ^config "not-an-int"}
+       ]})
+    (assert_raises
+      (fn [] (loader .reconcile rejected_candidate ReconcileMode/staged))
+      CompositionError
+      "staged reconciliation must reject a candidate that cannot activate")
+    (assert_equal ((runtime/.root .require loaded_key) .LoadedValue:value) 40
+      "a rejected staged candidate must leave the old instance active")
+
+    (var invalid
+      {^format 1
+       ^entries [{^id "provider" ^module "provider.gene" ^config 99
+                  ^^unknown}]})
+    (assert_raises (fn [] (loader .reconcile invalid)) CompositionError
+      "the complete manifest must validate before reconciliation")
+    (assert_equal ((runtime/.root .require loaded_key) .LoadedValue:value) 40
+      "invalid manifest data must not mutate the live composition")
+
+    (var updated
+      {^format 1
+       ^entries [
+         {^id "provider" ^module "provider.gene" ^config 42}
+       ]})
+    (var second (loader .reconcile updated ReconcileMode/staged))
+    (assert_equal ((runtime/.root .require loaded_key) .LoadedValue:value) 42
+      "config-only reconciliation must restart the retained entry")
+    ($assert (&& (== direct_value/.get 42)
+                (== direct_activations/.get 2)
+                (== direct_cleanups/.get 1)
+                (== direct_consumer/.state InstanceState/active))
+      "staged provider replacement must quiesce and restart direct consumers")
+    (var updated_inspection runtime/.inspect)
+    ($assert (&& (== (uid_for updated_inspection "fixture/provider")
+                    original_provider_uid)
+                (== (uid_for updated_inspection "direct/consumer")
+                    original_consumer_uid))
+      "staged revisions must preserve the public instance uid")
+
+    (repeat offset in 3
+      (loader .reconcile
+        {^format 1
+         ^entries [{^id "provider" ^module "provider.gene"
+                    ^config (+ 50 offset)}]}
+        ReconcileMode/staged))
+    (var repeated_inspection runtime/.inspect)
+    ($assert (&& (== ($size repeated_inspection/instances) 2)
+                (== ($size repeated_inspection/services) 1)
+                (== ((runtime/.root .require loaded_key) .LoadedValue:value) 52))
+      "repeated staged swaps must leave no duplicate instance or provider roots")
+
+    (var loader_inspection loader/.inspect)
+    (var shared_path nil)
+    (for node in loader_inspection/entries/0/graph/nodes
+      (if_not node/owned (set shared_path node/path)))
+    ($assert ($present? shared_path)
+      "the generation graph must retain admitted shared dependencies")
+    (var shared_change (loader .reload [shared_path]))
+    (assert_equal shared_change/status "restart_required"
+      "a shared contract change must request full process restart")
+    (assert_equal ((runtime/.root .require loaded_key) .LoadedValue:value) 52
+      "restart-required reload must not mutate the live composition")
+
+    (var disabled
+      {^format 1
+       ^entries [
+         {^id "group" ^^group ^^disabled
+          ^children [{^id "provider" ^module "provider.gene" ^config 1}]}
+       ]})
+    (var third (loader .reconcile disabled))
+    (assert_equal (runtime/.root .get loaded_key) nil
+      "inherited disable must remove descendant plugin instances")
+    (assert_equal direct_consumer/.state InstanceState/pending
+      "withdrawing a loader provider must quiesce direct consumers")
+    (assert_equal third/entries/0/state "group"
+      "a disabled group remains visible in composition inspection")
+
+    loader/.dispose
+    loader/.dispose)
+
+  (it "reconciles host plugins per entry and keeps activation failures local" [t]
+    (fn entry_for [snapshot, id : Str]
+      (for entry in snapshot/entries
+        (if (== entry/id id) (return entry)))
+      nil)
+
+    (var activations ($cell 0))
+    (fn activate_counted [ctx, config]
+      (activations .set (+ activations/.get 1)))
+    (fn activate_failing [ctx, config]
+      (fail (LoaderBoom ^_msg "unlucky")))
+    (var counted
+      (PluginSpec ^id "host/counted" ^config_schema nil ^requires []
+                  ^provides [] ^reload nil ^activate activate_counted))
+    (var failing
+      (PluginSpec ^id "host/failing" ^config_schema nil ^requires []
+                  ^provides [] ^reload nil ^activate activate_failing))
+    (var repaired
+      (PluginSpec ^id "host/failing" ^config_schema nil ^requires []
+                  ^provides [] ^reload nil ^activate activate_counted))
+
+    (var runtime
+      (new_runtime
+        (RuntimeOptions ^logger nil ^invoker (default_plugin_invoker)
+                        ^default_limits (invocation_limits))))
+    (set t/runtime runtime)
+    (var loader
+      (runtime .loader
+        (LoaderOptions
+          ^plugin_root "fixtures/plugins" ^shared []
+          ^max_namespaces []
+          ^default_limits nil ^reload_policy nil)))
+    (var manifest
+      {^format 1
+       ^entries [{^id "counted" ^module "host/counted"}
+                 {^id "failing" ^module "host/failing"}]})
+
+    (var first (loader .reconcile_plugins manifest {^counted counted ^failing failing}))
+    (var counted_entry (entry_for first "counted"))
+    (var failing_entry (entry_for first "failing"))
+    (assert_equal counted_entry/state "active"
+      "a host plugin must activate beside a failing sibling")
+    (assert_equal failing_entry/state "failed"
+      "an activation failure must stay on its own entry")
+    ($assert ($present? failing_entry/error)
+      "a failed entry must report its activation error")
+
+    (var second (loader .reconcile_plugins manifest {^counted counted ^failing failing}))
+    ($assert (&& (== second/changed/.size 0) (== activations/.get 1))
+      "an unchanged reconcile must keep live host plugins without reactivation")
+
+    (var third (loader .reconcile_plugins manifest {^counted counted ^failing repaired}))
+    (var repaired_entry (entry_for third "failing"))
+    ($assert (&& (== repaired_entry/state "active") (== activations/.get 2))
+      "replacing one host plugin must restart only that entry")
+
+    (var fourth
+      (loader .reconcile_plugins
+        {^format 1 ^entries [{^id "counted" ^module "host/counted"}]}
+        {^counted counted}))
+    (var remaining (entry_for fourth "counted"))
+    ($assert (&& (== fourth/entries/.size 1)
+                 (== remaining/state "active")
+                 (== activations/.get 2))
+      "removing an entry must leave its sibling live")
+    loader/.dispose)
+
+  (it "keeps healthy staged entries when a host allows failed activations" [t]
+    (let runtime
+      (new_runtime
+        (RuntimeOptions ^logger nil ^invoker (default_plugin_invoker)
+          ^default_limits (invocation_limits))))
+    (set t/runtime runtime)
+    (let loader_cell ($cell nil))
+    (let loader
+      (runtime .loader
+        (LoaderOptions ^plugin_root "fixtures/plugins" ^shared []
+          ^max_namespaces [] ^default_limits nil ^reload_policy nil
+          ^^allow_failed
+          ^retirement (fn [ticket] (loader_cell/.get .retire ticket)))))
+    (loader_cell .set loader)
+    (let healthy
+      (PluginSpec ^id "host/healthy" ^config_schema nil ^requires []
+        ^provides [] ^reload nil ^activate (fn [ctx, config] nil)))
+    (let broken
+      (PluginSpec ^id "host/broken" ^config_schema nil ^requires []
+        ^provides [] ^reload nil
+        ^activate (fn [ctx, config]
+          (fail (LoaderBoom ^_msg "activation failed")))))
+    (let snapshot
+      (loader .reconcile_plugins
+        {^format 1 ^entries [{^id "healthy" ^module "host/healthy"}
+                              {^id "broken" ^module "host/broken"}]}
+        {^healthy healthy ^broken broken}))
+    (let states {})
+    (for entry in snapshot/entries (states .put entry/id entry/state))
+    (assert_equal (states .get "healthy") "active")
+    (assert_equal (states .get "broken") "failed")
+    loader/.dispose))
